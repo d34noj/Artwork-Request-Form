@@ -276,7 +276,7 @@ def history_from(tabs):
             r = pad(row)
             out.append({"Date": day or month, "Tab": title, "Row": i + 1, "Job": r[C_JOB].strip(), "Client": r[C_CLIENT].strip(),
                         "Site": r[C_SITE].strip(), "PM": r[C_PM].strip(), "Hrs": r[C_TIME].strip(), "Drw. by": r[C_DRAWN].strip(),
-                        "Notes": r[C_NOTES].strip(), "Drw. No.": r[C_DWG].strip()})
+                        "Notes": r[C_NOTES].strip(), "Drw. No.": r[C_DWG].strip(), "Pri": r[0].strip()})
     out.sort(key=lambda x: (x["Date"], x["Tab"], x["Row"]))
     return out
 
@@ -441,6 +441,44 @@ def all_history():
     res = b.values_batch_get([f"'{t}'!A1:K" for t in titles]).get("valueRanges", [])
     tabs = {t: strip_done(r.get("values", [])) for t, r in zip(titles, res)}
     return history_from(tabs)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def done_flags():
+    """{(tab, row): True/False} for tabs with a Done tick-box column (rows count the same as all_history's)."""
+    b = book()
+    titles = [w.title for w in b.worksheets() if tab_month(w.title)]
+    res = b.values_batch_get([f"'{t}'!A1:A" for t in titles]).get("valueRanges", [])
+    out = {}
+    for t, r in zip(titles, res):
+        vals = r.get("values", [])
+        if not vals or str(vals[0][0] if vals[0] else "").strip().lower() != "done":
+            continue
+        for i, row in enumerate(vals):
+            out[(t, i + 1)] = bool(row) and str(row[0]).strip().upper() == "TRUE"
+    return out
+
+
+# Job Index tab - written every 15 minutes by job_indexer.py on Dean's PC (it can see Z:, the app can't)
+JOB_INDEX_TAB = _secret("job_index_tab", "Job Index")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def job_index():
+    """{job no.: [one dict per Clarity folder]} from the Job Index tab ({} if it isn't there yet)."""
+    try:
+        vals = book().worksheet(JOB_INDEX_TAB).get_all_values()
+    except Exception:
+        return {}
+    if not vals:
+        return {}
+    head = [h.strip() for h in vals[0]]
+    out = {}
+    for r in vals[1:]:
+        d = dict(zip(head, list(r) + [""] * len(head)))
+        if d.get("Job", "").strip():
+            out.setdefault(d["Job"].strip(), []).append(d)
+    return out
 
 
 def latest_for(job):
@@ -1302,6 +1340,95 @@ def saved_screen():
 # --------------------------------------------------------------------------------------
 # Screens
 # --------------------------------------------------------------------------------------
+def approval_kind(result):
+    r = (result or "").lower()
+    if not r:
+        return ""
+    if "after approval" in r or "post approval" in r or "post-approval" in r:
+        return "approved"
+    if any(w in r for w in ("amend", "not approved", "reject", "resubmit", "revise")):
+        return "amends"
+    if any(w in r for w in ("check", "possible", "unsure")):
+        return "check"
+    return "approved"
+
+
+def card_stages(hits, folders, today=None):
+    """The job card's steps: (label, detail, state) with state 'done' / 'now' / 'todo' / 'warn'."""
+    today = today or dt.date.today()
+    first, last = hits[0], hits[-1]
+    techs = sorted({h["Drw. by"] for h in hits if h["Drw. by"]})
+    done = any(h.get("Done") for h in hits)
+    drawings = [d for f in folders for d in (f.get("Latest drawings") or "").split(", ") if d]
+    approval = next((f for f in folders if f.get("Approval")), None)
+    dxf = sum(int(f["Router DXFs"]) for f in folders if str(f.get("Router DXFs", "")).isdigit())
+    has_router = any(str(f.get("Router DXFs", "")).strip() != "" for f in folders)
+
+    out = [("Requested", f"{first['Date']:%d/%m/%y}" + (f" by {first['PM']}" if first.get("PM") else ""), "done")]
+    if not techs:
+        out.append(("CAD tech", "Waiting to be given out", "now"))
+    else:
+        d = last["Date"]
+        when = "today" if d == today else (f"booked for {d:%a %d/%m}" if d > today else f"last on {d:%d/%m/%y}")
+        pri = str(last.get("Pri", "")).strip().upper()
+        tag = " · URGENT" if pri == "URGENT" else (" · ON HOLD" if pri == "ON HOLD" else "")
+        out.append(("Drawing", f"{', '.join(techs)} - {when}{tag}", "done" if (done or drawings) else ("warn" if tag == " · ON HOLD" else "now")))
+    if drawings:
+        more = f" +{len(drawings) - 3} more" if len(drawings) > 3 else ""
+        out.append(("Drawn", ", ".join(drawings[:3]) + more, "done"))
+    elif done:
+        out.append(("Drawn", "Ticked done on the schedule", "done"))
+    else:
+        out.append(("Drawn", "No drawings in the folder yet", "todo"))
+    if approval:
+        kind = approval_kind(approval["Approval"])
+        bits = " · ".join(x for x in (approval.get("Approval date", "")[:8], approval.get("Approved pack", ""),
+                                      approval.get("Approved by", "")) if x)
+        if kind == "amends":
+            out.append(("Amends", f"Client wants changes - {bits}" if bits else "Client wants changes", "warn"))
+        elif kind == "check":
+            out.append(("Approval", f"Needs checking - {bits}" if bits else "Needs checking", "warn"))
+        else:
+            out.append(("Approved", bits or approval["Approval"], "done"))
+    else:
+        out.append(("Approved", "Not yet", "todo"))
+    if dxf:
+        out.append(("Router", f"{dxf} DXF file{'s' if dxf != 1 else ''}", "done"))
+    else:
+        out.append(("Router", "Folder there, no DXFs yet" if has_router else "Not set up yet", "todo"))
+    return out
+
+
+def job_card(job, hits):
+    """Where a job's at, in one box: schedule + what the indexer found in its Clarity folder. Returns its folder rows."""
+    try:
+        flags = done_flags()
+        hits = [dict(h, Done=flags.get((h["Tab"], h["Row"]))) for h in hits]
+    except Exception:
+        pass
+    folders = job_index().get(str(job), [])
+    stages = card_stages(hits, folders)
+    colours = {"done": ("#E8F5E9", "#1B5E20", "&#10003;"), "now": ("#FFF4E5", "#8A4B00", "&#9679;"),
+               "warn": ("#FDECEA", "#B71C1C", "!"), "todo": ("#F3F3F3", "#777", "&#9675;")}
+    boxes = "".join(
+        f'<div style="flex:1;min-width:150px;background:{colours[s][0]};border-radius:8px;padding:10px 12px;">'
+        f'<div style="font-weight:700;color:{colours[s][1]};">{colours[s][2]} {label}</div>'
+        f'<div style="font-size:.88rem;margin-top:3px;">{detail}</div></div>'
+        for label, detail, s in stages)
+    with st.container(border=True):
+        st.markdown(f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{boxes}</div>', unsafe_allow_html=True)
+        if folders:
+            when = folders[0].get("Indexed", "")
+            extra = f" · {len(folders)} folders with this job number" if len(folders) > 1 else ""
+            st.caption(f"Folder info from Z: - last checked {when}{extra}. Last change in the folder: "
+                       f"{folders[0].get('Last change') or '-'}")
+        elif job_index():
+            st.caption("No Clarity folder found for this job number on Z: yet.")
+        else:
+            st.caption("Folder info isn't set up yet - it comes from the Job Index tab, filled in by the indexer on Dean's PC.")
+    return folders
+
+
 def open_folder_button(path, key):
     """Opens the folder in Explorer when the app is running on an office PC that can see Z:."""
     if os.name == "nt" and os.path.isdir(path):
@@ -2120,7 +2247,8 @@ def find_job():
     last = hits[-1]
     if re.fullmatch(r"\d{4,6}", q):
         st.subheader(f"{q} - {last['Client']} - {last['Site']}")
-        path = find_local_folder(q, last["Client"]) or folder_path(q, last["Client"])
+        folders = job_card(q, hits)
+        path = find_local_folder(q, last["Client"]) or (folders[0]["Folder"] if folders else folder_path(q, last["Client"]))
         st.code(path, language=None)
         if not open_folder_button(path, "fj_open"):
             st.caption("Copy the path into the Explorer address bar. (Running the app on an office PC gives you an Open folder button.)")
@@ -2132,7 +2260,7 @@ def find_job():
         m3.metric("Hours logged", f"{hrs:g}")
     df = pd.DataFrame(hits[::-1][:300])
     df["Date"] = df["Date"].apply(lambda d: f"{d:%d/%m/%y}")
-    st.dataframe(df.drop(columns=["Tab", "Row"]), hide_index=True, use_container_width=True)
+    st.dataframe(df.drop(columns=["Tab", "Row", "Pri"], errors="ignore"), hide_index=True, use_container_width=True)
 
 
 # --------------------------------------------------------------------------------------
@@ -2193,7 +2321,7 @@ if __name__ == "__main__":
         "Unallocated Jobs": "Give waiting jobs to a CAD tech",
         "Edit Schedule": "Move jobs to another day or CAD tech",
         "Holidays": "Who's off, and book holidays",
-        "Find a Job": "Job history and Clarity folder",
+        "Find a Job": "Job card, history and Clarity folder",
         "Saved Requests": "Every request made, for reference",
         "Drawing Numbers": "Next number per tech, and clashes",
     }
@@ -2258,6 +2386,8 @@ if __name__ == "__main__":
         "Find a Job": [
             "Type a job number for its full history on the schedule, or a client / site name to search.",
             "The Clarity folder path is shown to copy into Explorer. Run the app on an office PC and you get an Open folder button.",
+            "A job number also shows its job card: requested, who's drawing it, the latest drawings in its folder, approval "
+            "(from Rich's approvals log) and router files. Folder info is checked every 15 minutes in work hours.",
         ],
     }
     ADMIN_TOOLS = ["Weekly Report", "Drawing Numbers"]
