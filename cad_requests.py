@@ -1427,6 +1427,8 @@ def card_stages(hits, folders, today=None):
         out.append(("Drawn", "Ticked done on the schedule", "done"))
     else:
         out.append(("Drawn", "No drawings in the folder yet", "todo"))
+    pack = next((f.get("Latest pack") for f in folders if f.get("Latest pack")), "")
+    out.append(("Latest pack", pack or "No manual in the folder yet", "done" if pack else "todo"))
     if marked:
         out.append(("Approved", f"Marked on the schedule {marked.lstrip(chr(10003)).strip()}", "done"))
     elif approval:
@@ -2482,7 +2484,7 @@ if __name__ == "__main__":
         "Find a Job": [
             "Type a job number for its full history on the schedule, or a client / site name to search.",
             "The Clarity folder path is shown to copy into Explorer. Run the app on an office PC and you get an Open folder button.",
-            "A job number also shows its job card: requested, who's drawing it, the latest drawings in its folder, approval "
+            "A job number also shows its job card: requested, who's drawing it, the latest drawings and manual revision in its folder, approval "
             "(from Rich's approvals log or the schedule). Folder info is checked every 15 minutes in work hours.",
             "Press Mark as approved to tick the Approved column on the job's latest line on the cad schedule (Undo takes it off).",
         ],
