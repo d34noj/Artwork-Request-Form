@@ -1429,6 +1429,31 @@ def job_card(job, hits):
     return folders
 
 
+def copy_path_box(path):
+    """The folder path with a big Copy button in front of it (to paste into the Explorer address bar)."""
+    import html
+    import json
+    import streamlit.components.v1 as components
+    components.html(f"""
+<div style="display:flex;align-items:center;gap:10px;font-family:'Source Sans Pro',sans-serif;">
+  <button id="cp" style="background:{BRAND};color:#fff;border:0;border-radius:6px;padding:8px 16px;font-weight:600;
+          font-size:15px;cursor:pointer;white-space:nowrap;">&#128203; Copy path</button>
+  <code style="background:#f0f2f6;border-radius:6px;padding:8px 12px;font-size:14px;overflow-x:auto;white-space:nowrap;
+        flex:1;">{html.escape(path)}</code>
+</div>
+<script>
+const b = document.getElementById("cp"), t = {json.dumps(path)};
+function done() {{ b.innerHTML = "&#10003; Copied"; setTimeout(() => b.innerHTML = "&#128203; Copy path", 1800); }}
+b.onclick = () => {{
+  if (navigator.clipboard) {{ navigator.clipboard.writeText(t).then(done, fallback); }} else {{ fallback(); }}
+}};
+function fallback() {{
+  const a = document.createElement("textarea"); a.value = t; document.body.appendChild(a); a.select();
+  try {{ document.execCommand("copy"); done(); }} catch (e) {{}} a.remove();
+}}
+</script>""", height=52)
+
+
 def open_folder_button(path, key):
     """Opens the folder in Explorer when the app is running on an office PC that can see Z:."""
     if os.name == "nt" and os.path.isdir(path):
@@ -2249,7 +2274,7 @@ def find_job():
         st.subheader(f"{q} - {last['Client']} - {last['Site']}")
         folders = job_card(q, hits)
         path = find_local_folder(q, last["Client"]) or (folders[0]["Folder"] if folders else folder_path(q, last["Client"]))
-        st.code(path, language=None)
+        copy_path_box(path)
         if not open_folder_button(path, "fj_open"):
             st.caption("Copy the path into the Explorer address bar. (Running the app on an office PC gives you an Open folder button.)")
         drawn = sorted({h["Drw. by"] for h in hits if h["Drw. by"]})
