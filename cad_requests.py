@@ -443,20 +443,68 @@ def all_history():
     return history_from(tabs)
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def done_flags():
-    """{(tab, row): True/False} for tabs with a Done tick-box column (rows count the same as all_history's)."""
+APPROVED_HEAD = "Approved"
+
+
+def approved_col(head):
+    """(real 0-based column of 'Approved' in a tab's header row, True if the header's already there)."""
+    low = [str(h).strip().lower() for h in head]
+    if APPROVED_HEAD.lower() in low:
+        return low.index(APPROVED_HEAD.lower()), True
+    if "started?" in low:
+        return low.index("started?") + 1, False
+    return max(len(head), NCOLS + 2), False
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def sched_marks():
+    """{(tab, row): {"done": True/False/None, "approved": 'text in the Approved column'}} - rows count the same as
+    all_history's (the Done column only shifts columns, not rows)."""
     b = book()
     titles = [w.title for w in b.worksheets() if tab_month(w.title)]
-    res = b.values_batch_get([f"'{t}'!A1:A" for t in titles]).get("valueRanges", [])
+    res = b.values_batch_get([f"'{t}'!A1:Z" for t in titles]).get("valueRanges", [])
     out = {}
     for t, r in zip(titles, res):
         vals = r.get("values", [])
-        if not vals or str(vals[0][0] if vals[0] else "").strip().lower() != "done":
+        if not vals:
             continue
+        has_done = has_done_col(vals)
+        ac, has_appr = approved_col(vals[0])
         for i, row in enumerate(vals):
-            out[(t, i + 1)] = bool(row) and str(row[0]).strip().upper() == "TRUE"
+            if i == 0:
+                continue
+            done = (bool(row) and str(row[0]).strip().upper() == "TRUE") if has_done else None
+            appr = str(row[ac]).strip() if has_appr and len(row) > ac else ""
+            if done or appr:
+                out[(t, i + 1)] = {"done": done, "approved": appr}
     return out
+
+
+def set_approved(tab, job, site, on=True):
+    """Ticks (or clears) the job's Approved cell on its last line in that tab. Adds the 'Approved' column header if the
+    tab hasn't got one yet. Returns the row it wrote to."""
+    w = book().worksheet(tab)
+    vals = w.get_all_values()
+    rows = strip_done(vals)
+    hits = [i + 1 for i, x in enumerate(rows) if i and pad(x)[C_JOB].strip() == str(job) and
+            (not site or pad(x)[C_SITE].strip() == site)] or \
+           [i + 1 for i, x in enumerate(rows) if i and pad(x)[C_JOB].strip() == str(job)]
+    if not hits:
+        raise RuntimeError(f"Couldn't find {job} on the '{tab}' tab any more - it may have been moved.")
+    row = hits[-1]
+    ac, has = approved_col(vals[0] if vals else [])
+    letter = col_letter(ac)
+    if ac + 1 > w.col_count:
+        w.add_cols(ac + 1 - w.col_count)
+    if not has:
+        w.update(range_name=f"{letter}1", values=[[APPROVED_HEAD]], value_input_option="RAW")
+    w.update(range_name=f"{letter}{row}", values=[[f"\u2713 {dt.date.today():%d/%m/%y}" if on else ""]],
+             value_input_option="RAW")
+    w.format(f"{letter}{row}", {"backgroundColor": {"red": 0.85, "green": 0.94, "blue": 0.85} if on else
+                                {"red": 1, "green": 1, "blue": 1},
+                                "textFormat": {"bold": on, "foregroundColor": {"red": 0.1, "green": 0.45, "blue": 0.15}}})
+    sched_marks.clear()
+    return row
 
 
 # Job Index tab - written every 15 minutes by job_indexer.py on Dean's PC (it can see Z:, the app can't)
@@ -1361,8 +1409,7 @@ def card_stages(hits, folders, today=None):
     done = any(h.get("Done") for h in hits)
     drawings = [d for f in folders for d in (f.get("Latest drawings") or "").split(", ") if d]
     approval = next((f for f in folders if f.get("Approval")), None)
-    dxf = sum(int(f["Router DXFs"]) for f in folders if str(f.get("Router DXFs", "")).isdigit())
-    has_router = any(str(f.get("Router DXFs", "")).strip() != "" for f in folders)
+    marked = next((h.get("Approved") for h in reversed(hits) if h.get("Approved")), "")
 
     out = [("Requested", f"{first['Date']:%d/%m/%y}" + (f" by {first['PM']}" if first.get("PM") else ""), "done")]
     if not techs:
@@ -1380,7 +1427,9 @@ def card_stages(hits, folders, today=None):
         out.append(("Drawn", "Ticked done on the schedule", "done"))
     else:
         out.append(("Drawn", "No drawings in the folder yet", "todo"))
-    if approval:
+    if marked:
+        out.append(("Approved", f"Marked on the schedule {marked.lstrip(chr(10003)).strip()}", "done"))
+    elif approval:
         kind = approval_kind(approval["Approval"])
         bits = " · ".join(x for x in (approval.get("Approval date", "")[:8], approval.get("Approved pack", ""),
                                       approval.get("Approved by", "")) if x)
@@ -1392,18 +1441,15 @@ def card_stages(hits, folders, today=None):
             out.append(("Approved", bits or approval["Approval"], "done"))
     else:
         out.append(("Approved", "Not yet", "todo"))
-    if dxf:
-        out.append(("Router", f"{dxf} DXF file{'s' if dxf != 1 else ''}", "done"))
-    else:
-        out.append(("Router", "Folder there, no DXFs yet" if has_router else "Not set up yet", "todo"))
     return out
 
 
 def job_card(job, hits):
     """Where a job's at, in one box: schedule + what the indexer found in its Clarity folder. Returns its folder rows."""
     try:
-        flags = done_flags()
-        hits = [dict(h, Done=flags.get((h["Tab"], h["Row"]))) for h in hits]
+        marks = sched_marks()
+        hits = [dict(h, Done=marks.get((h["Tab"], h["Row"]), {}).get("done"),
+                     Approved=marks.get((h["Tab"], h["Row"]), {}).get("approved", "")) for h in hits]
     except Exception:
         pass
     folders = job_index().get(str(job), [])
@@ -1417,6 +1463,31 @@ def job_card(job, hits):
         for label, detail, s in stages)
     with st.container(border=True):
         st.markdown(f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{boxes}</div>', unsafe_allow_html=True)
+        last = hits[-1]
+        marked = next((h.get("Approved") for h in reversed(hits) if h.get("Approved")), "")
+        b1, b2 = st.columns([1, 3])
+        if not marked:
+            if b1.button("\u2713 Mark as approved", key=f"fj_appr_{job}", type="primary",
+                         help="Ticks the Approved column on this job's latest line on the cad schedule"):
+                try:
+                    with st.spinner("Marking it approved on the schedule..."):
+                        row = set_approved(last["Tab"], job, last["Site"], True)
+                    st.session_state["fj_msg"] = ("ok", f"Marked approved on the schedule ({last['Tab']}, row {row}).")
+                except Exception as e:
+                    st.session_state["fj_msg"] = ("err", f"Couldn't mark it approved: {e}")
+                st.rerun()
+        elif b1.button("Undo approved", key=f"fj_unappr_{job}"):
+            try:
+                src = next(h for h in reversed(hits) if h.get("Approved"))
+                with st.spinner("Taking the approved tick off..."):
+                    set_approved(src["Tab"], job, src["Site"], False)
+                st.session_state["fj_msg"] = ("ok", "Approved tick taken off the schedule.")
+            except Exception as e:
+                st.session_state["fj_msg"] = ("err", f"Couldn't undo it: {e}")
+            st.rerun()
+        msg = st.session_state.pop("fj_msg", None)
+        if msg:
+            (b2.success if msg[0] == "ok" else b2.error)(msg[1])
         if folders:
             when = folders[0].get("Indexed", "")
             extra = f" · {len(folders)} folders with this job number" if len(folders) > 1 else ""
@@ -2412,7 +2483,8 @@ if __name__ == "__main__":
             "Type a job number for its full history on the schedule, or a client / site name to search.",
             "The Clarity folder path is shown to copy into Explorer. Run the app on an office PC and you get an Open folder button.",
             "A job number also shows its job card: requested, who's drawing it, the latest drawings in its folder, approval "
-            "(from Rich's approvals log) and router files. Folder info is checked every 15 minutes in work hours.",
+            "(from Rich's approvals log or the schedule). Folder info is checked every 15 minutes in work hours.",
+            "Press Mark as approved to tick the Approved column on the job's latest line on the cad schedule (Undo takes it off).",
         ],
     }
     ADMIN_TOOLS = ["Weekly Report", "Drawing Numbers"]
