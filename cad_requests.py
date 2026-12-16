@@ -2337,6 +2337,23 @@ def holidays_screen():
 
 
 
+def show_job(q, hits):
+    """Job card, folder path and totals for one job number."""
+    last = hits[-1]
+    st.subheader(f"{q} - {last['Client']} - {last['Site']}")
+    folders = job_card(q, hits)
+    path = find_local_folder(q, last["Client"]) or (folders[0]["Folder"] if folders else folder_path(q, last["Client"]))
+    copy_path_box(path)
+    if not open_folder_button(path, f"fj_open_{q}"):
+        st.caption("Copy the path into the Explorer address bar. (Running the app on an office PC gives you an Open folder button.)")
+    drawn = sorted({h["Drw. by"] for h in hits if h["Drw. by"]})
+    hrs = sum(float(h["Hrs"]) for h in hits if re.fullmatch(r"\d+(\.\d+)?", h["Hrs"]))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Days on the schedule", len({h["Date"] for h in hits}))
+    m2.metric("Drawn by", ", ".join(drawn) or "-")
+    m3.metric("Hours logged", f"{hrs:g}")
+
+
 def find_job():
     q = st.text_input("Job number, client or site", key="fj_q", placeholder="14973, Next, Braintree...").strip()
     if re.fullmatch(r"[Cc]\s*-?\s*\d{4,6}", q):
@@ -2353,20 +2370,23 @@ def find_job():
     if not hits:
         st.warning("Not on the schedule.")
         return
-    last = hits[-1]
     if re.fullmatch(r"\d{4,6}", q):
-        st.subheader(f"{q} - {last['Client']} - {last['Site']}")
-        folders = job_card(q, hits)
-        path = find_local_folder(q, last["Client"]) or (folders[0]["Folder"] if folders else folder_path(q, last["Client"]))
-        copy_path_box(path)
-        if not open_folder_button(path, "fj_open"):
-            st.caption("Copy the path into the Explorer address bar. (Running the app on an office PC gives you an Open folder button.)")
-        drawn = sorted({h["Drw. by"] for h in hits if h["Drw. by"]})
-        hrs = sum(float(h["Hrs"]) for h in hits if re.fullmatch(r"\d+(\.\d+)?", h["Hrs"]))
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Days on the schedule", len({h["Date"] for h in hits}))
-        m2.metric("Drawn by", ", ".join(drawn) or "-")
-        m3.metric("Hours logged", f"{hrs:g}")
+        show_job(q, hits)
+    else:
+        # Client / site search: pick one of the jobs it found (newest first) and show its card
+        latest = {}
+        for h in hits:
+            latest[h["Job"]] = h                                   # hits are oldest -> newest, so this keeps the newest
+        jobs = sorted((j for j in latest if j), key=lambda j: latest[j]["Date"], reverse=True)
+        if jobs:
+            if len(jobs) == 1:
+                pick = jobs[0]
+            else:
+                pick = st.selectbox(
+                    f"{len(jobs)} jobs found - pick one to see its job card", jobs, key=f"fj_pick_{q.lower()}",
+                    format_func=lambda j: f"{j} - {latest[j]['Client']} - {latest[j]['Site']}  (last on {latest[j]['Date']:%d/%m/%y})")
+            show_job(pick, [h for h in all_history() if h["Job"] == pick])
+            st.markdown(f"**Everything matching '{q}'**")
     df = pd.DataFrame(hits[::-1][:300])
     df["Date"] = df["Date"].apply(lambda d: f"{d:%d/%m/%y}")
     st.dataframe(df.drop(columns=["Tab", "Row", "Pri"], errors="ignore"), hide_index=True, use_container_width=True)
@@ -2495,7 +2515,7 @@ if __name__ == "__main__":
         "Find a Job": [
             "Type a job number for its full history on the schedule, or a client / site name to search.",
             "The Clarity folder path is shown to copy into Explorer. Run the app on an office PC and you get an Open folder button.",
-            "A job number also shows its job card: requested, who's drawing it, the latest drawings and manual revision in its folder, approval "
+            "A job number (or picking one of the jobs a client / site search finds) shows its job card: requested, who's drawing it, the latest drawings and manual revision in its folder, approval "
             "(from Rich's approvals log or the schedule). Folder info is checked every 15 minutes in work hours.",
             "Press Mark as approved to tick the Approved column on the job's latest line on the cad schedule (Undo takes it off).",
         ],
