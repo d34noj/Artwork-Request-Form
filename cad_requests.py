@@ -318,6 +318,17 @@ def book():
                                "from the first {  to the last }.")
     else:
         creds = _secret("gcp_service_account")
+    if not creds:                                # running on an office PC: use the key .json sitting next to the app
+        import glob
+        for f in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "*.json"))):
+            try:
+                with open(f, encoding="utf-8-sig") as fh:
+                    d = json.load(fh)
+                if "private_key" in d:
+                    creds = d
+                    break
+            except (OSError, ValueError):
+                continue
     if not creds:
         raise RuntimeError("No Google key set up yet - see SETUP.txt (gcp_json in the app's Secrets).")
     creds = dict(creds)
